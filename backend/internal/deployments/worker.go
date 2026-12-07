@@ -90,15 +90,14 @@ func (w *Worker) process(job deployJob) {
 
 	w.updateStatus(ctx, depID, "running", "Deployment started")
 
-	for _, step := range w.buildSteps(site, depID, srcDir) {
-		w.appendLog(ctx, depID, step.level, step.message)
-		var err error
-		site, err = step.fn(ctx)
-		if err != nil {
-			w.appendLog(ctx, depID, "error", err.Error())
-			w.finish(ctx, depID, "failed", err.Error())
-			return
-		}
+	var err error
+	site, err = runSteps(ctx, site, w.buildSteps(site, depID, srcDir), func(step deployStep) {
+		w.appendLog(ctx, depID, step.level, stepLogMessage(step.id, step.message))
+	})
+	if err != nil {
+		w.appendLog(ctx, depID, "error", err.Error())
+		w.finish(ctx, depID, "failed", err.Error())
+		return
 	}
 
 	_, _ = w.queries.UpdateSiteStatus(ctx, db.UpdateSiteStatusParams{
@@ -106,7 +105,7 @@ func (w *Worker) process(job deployJob) {
 		Status: "active",
 	})
 
-	w.appendLog(ctx, depID, "info", "Cleaning unused Docker images and build cache")
+	w.appendLog(ctx, depID, "info", stepLogMessage("cleaning", "Cleaning unused Docker images and build cache"))
 	if prune, err := w.docker.Prune(ctx); err != nil {
 		w.appendLog(ctx, depID, "warn", "Docker prune skipped: "+err.Error())
 	} else if prune.SpaceReclaimed > 0 || prune.ImagesDeleted > 0 || prune.ContainersDeleted > 0 {
@@ -120,14 +119,40 @@ func (w *Worker) process(job deployJob) {
 }
 
 type deployStep struct {
+	id      string
 	level   string
 	message string
 	fn      func(context.Context) (db.Site, error)
 }
 
+func stepLogMessage(id, message string) string {
+	return "step:" + id + " " + message
+}
+
+func runSteps(ctx context.Context, site db.Site, steps []deployStep, onStart func(deployStep)) (db.Site, error) {
+	for _, step := range steps {
+		onStart(step)
+		var err error
+		site, err = step.fn(ctx)
+		if err != nil {
+			return site, err
+		}
+	}
+	return site, nil
+}
+
+func plannedStageIDs(site db.Site) []string {
+	steps := (&Worker{}).buildSteps(site, uuid.Nil, "")
+	ids := make([]string, 0, len(steps)+1)
+	for _, step := range steps {
+		ids = append(ids, step.id)
+	}
+	return append(ids, "cleaning")
+}
+
 func (w *Worker) buildSteps(site db.Site, depID uuid.UUID, srcDir string) []deployStep {
 	steps := []deployStep{
-		{"info", fmt.Sprintf("Cloning %s (branch %s)", site.GitRepoUrl, site.GitBranch), func(ctx context.Context) (db.Site, error) {
+		{"cloning", "info", fmt.Sprintf("Cloning %s (branch %s)", site.GitRepoUrl, site.GitBranch), func(ctx context.Context) (db.Site, error) {
 			if site.GitRepoUrl == "" {
 				return site, fmt.Errorf("git repository url is empty")
 			}
@@ -161,7 +186,7 @@ func (w *Worker) buildSteps(site db.Site, depID uuid.UUID, srcDir string) []depl
 			}
 			return site, nil
 		}},
-		{"info", "Building Docker image " + docker.ImageTagForSlug(site.Slug), func(ctx context.Context) (db.Site, error) {
+		{"building", "info", "Building Docker image " + docker.ImageTagForSlug(site.Slug), func(ctx context.Context) (db.Site, error) {
 			if err := w.stepBuild(site, srcDir, depID)(ctx); err != nil {
 				return site, err
 			}
@@ -171,7 +196,7 @@ func (w *Worker) buildSteps(site db.Site, depID uuid.UUID, srcDir string) []depl
 
 	if sites.IsTelegramBot(site.SiteType) {
 		steps = append(steps, deployStep{
-			"info", "Starting bot container",
+			"starting", "info", "Starting bot container",
 			func(ctx context.Context) (db.Site, error) {
 				if err := w.stepRun(site)(ctx); err != nil {
 					return site, err
@@ -183,65 +208,69 @@ func (w *Worker) buildSteps(site db.Site, depID uuid.UUID, srcDir string) []depl
 	}
 
 	if !sites.UsesHostNetwork(site) {
-		steps = append(steps, deployStep{"info", "Allocating host port", func(ctx context.Context) (db.Site, error) {
+		steps = append(steps, deployStep{"allocating_port", "info", "Allocating host port", func(ctx context.Context) (db.Site, error) {
 			if err := w.stepAllocatePort(&site)(ctx); err != nil {
 				return site, err
 			}
 			return w.reloadSite(ctx, site.ID)
 		}})
 	} else {
-		steps = append(steps, deployStep{"info", "Using host network (network_mode: host)", func(ctx context.Context) (db.Site, error) {
+		steps = append(steps, deployStep{"host_network", "info", "Using host network (network_mode: host)", func(ctx context.Context) (db.Site, error) {
 			return site, nil
 		}})
 	}
 
 	steps = append(steps,
-		deployStep{"info", "Starting container" + containerNetworkNote(site), func(ctx context.Context) (db.Site, error) {
+		deployStep{"starting", "info", "Starting container" + containerNetworkNote(site), func(ctx context.Context) (db.Site, error) {
 			if err := w.stepRun(site)(ctx); err != nil {
 				return site, err
 			}
 			return site, nil
 		}},
-		deployStep{"info", "Writing nginx config", func(ctx context.Context) (db.Site, error) {
+		deployStep{"writing_nginx", "info", "Writing nginx config", func(ctx context.Context) (db.Site, error) {
 			if err := w.stepNginx(site)(ctx); err != nil {
 				return site, err
 			}
 			return site, nil
 		}},
-		deployStep{"info", "Testing nginx config", func(ctx context.Context) (db.Site, error) {
+		deployStep{"testing_nginx", "info", "Testing nginx config", func(ctx context.Context) (db.Site, error) {
 			return site, w.stepNginxTest(ctx)
 		}},
-		deployStep{"info", "Reloading nginx", func(ctx context.Context) (db.Site, error) {
-			return site, w.stepNginxReload(ctx)
-		}},
-		deployStep{"info", "Issuing SSL certificate", func(ctx context.Context) (db.Site, error) {
-			if err := w.stepSSL(site, depID)(ctx); err != nil {
-				return site, err
-			}
-			return site, nil
-		}},
-		deployStep{"info", "Updating nginx config for HTTPS", func(ctx context.Context) (db.Site, error) {
-			if !site.NginxSslEnabled {
-				return site, nil
-			}
-			if err := w.stepNginx(site)(ctx); err != nil {
-				return site, err
-			}
-			return site, nil
-		}},
-		deployStep{"info", "Testing nginx config (HTTPS)", func(ctx context.Context) (db.Site, error) {
-			if !site.NginxSslEnabled {
-				return site, nil
-			}
-			return site, w.stepNginxTest(ctx)
-		}},
-		deployStep{"info", "Reloading nginx (HTTPS)", func(ctx context.Context) (db.Site, error) {
-			if !site.NginxSslEnabled {
-				return site, nil
-			}
+		deployStep{"reloading_nginx", "info", "Reloading nginx", func(ctx context.Context) (db.Site, error) {
 			return site, w.stepNginxReload(ctx)
 		}},
 	)
+	if site.NginxSslEnabled {
+		steps = append(steps,
+			deployStep{"issuing_ssl", "info", "Issuing SSL certificate", func(ctx context.Context) (db.Site, error) {
+				if err := w.stepSSL(site, depID)(ctx); err != nil {
+					return site, err
+				}
+				return site, nil
+			}},
+			deployStep{"updating_nginx_https", "info", "Updating nginx config for HTTPS", func(ctx context.Context) (db.Site, error) {
+				if !site.NginxSslEnabled {
+					return site, nil
+				}
+				if err := w.stepNginx(site)(ctx); err != nil {
+					return site, err
+				}
+				return site, nil
+			}},
+			deployStep{"testing_nginx_https", "info", "Testing nginx config (HTTPS)", func(ctx context.Context) (db.Site, error) {
+				if !site.NginxSslEnabled {
+					return site, nil
+				}
+				return site, w.stepNginxTest(ctx)
+			}},
+			deployStep{"reloading_nginx_https", "info", "Reloading nginx (HTTPS)", func(ctx context.Context) (db.Site, error) {
+				if !site.NginxSslEnabled {
+					return site, nil
+				}
+				return site, w.stepNginxReload(ctx)
+			}},
+		)
+	}
 	return steps
 }
 

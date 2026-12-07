@@ -2,8 +2,10 @@
 
 import { useParams } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
+import { ActionProgress, beginActionProgress, isAbortError, useStreamSignals } from "@/components/ActionProgress";
 import { KeyValueEditor } from "@/components/KeyValueEditor";
 import { SiteTabs } from "@/components/SiteTabs";
+import { actionStages, type ActionProgressState } from "@/lib/action-progress";
 import { api, ApiError } from "@/lib/api";
 import { useI18n } from "@/lib/i18n/context";
 import type { EnvVar, SecretMeta, Site } from "@/lib/types";
@@ -16,6 +18,8 @@ export default function SiteSecretsPage() {
   const [error, setError] = useState<string | null>(null);
   const [draft, setDraft] = useState<EnvVar[]>([{ key: "", value: "" }]);
   const [saving, setSaving] = useState(false);
+  const [progress, setProgress] = useState<ActionProgressState | null>(null);
+  const openStream = useStreamSignals();
 
   const load = useCallback(async () => {
     try {
@@ -42,26 +46,55 @@ export default function SiteSecretsPage() {
 
     setSaving(true);
     setError(null);
+    const request = openStream();
+    const onStage = beginActionProgress(setProgress, actionStages("upsert_secret"));
     try {
-      for (const row of toSave) {
-        await api.upsertSecret(id, row.key.trim(), row.value);
+      for (let i = 0; i < toSave.length; i++) {
+        const row = toSave[i];
+        const last = i === toSave.length - 1;
+        await api.streamUpsertSecret(
+          id,
+          row.key.trim(),
+          row.value,
+          (event) => {
+            if (event.phase === "done" && !last) return;
+            onStage(event);
+          },
+          request.signal,
+        );
       }
+      setProgress(null);
       setDraft([{ key: "", value: "" }]);
       await load();
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : t("secrets.saveFailed"));
+      if (!isAbortError(err)) {
+        const message = err instanceof ApiError ? err.message : t("secrets.saveFailed");
+        await load();
+        setError(message);
+      }
     } finally {
+      request.finish();
       setSaving(false);
     }
   };
 
   const handleDelete = async (key: string) => {
     if (!confirm(t("secrets.deleteConfirm", { key }))) return;
+    setError(null);
+    const request = openStream();
+    const onStage = beginActionProgress(setProgress, actionStages("delete_secret"));
     try {
-      await api.deleteSecret(id, key);
+      await api.streamDeleteSecret(id, key, onStage, request.signal);
+      setProgress(null);
       await load();
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : t("secrets.deleteFailed"));
+      if (!isAbortError(err)) {
+        const message = err instanceof ApiError ? err.message : t("secrets.deleteFailed");
+        await load();
+        setError(message);
+      }
+    } finally {
+      request.finish();
     }
   };
 
@@ -136,6 +169,12 @@ export default function SiteSecretsPage() {
         <button type="submit" className="btn" disabled={saving}>
           {saving ? t("common.saving") : t("secrets.saveSecrets")}
         </button>
+        {progress && (
+          <ActionProgress
+            percent={progress.percent}
+            label={t(`progress.stages.${progress.current}`)}
+          />
+        )}
       </form>
     </div>
   );

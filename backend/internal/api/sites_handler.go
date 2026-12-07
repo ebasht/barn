@@ -60,6 +60,13 @@ func (h *SitesHandler) Create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if stream, ok := openActionStream(w, r); ok {
+		runStage(stream, r.Context(), sitesvc.StageCreating, func(ctx context.Context) (sitesvc.SiteResponse, error) {
+			return h.sites.Create(ctx, req)
+		})
+		return
+	}
+
 	site, err := h.sites.Create(r.Context(), req)
 	if err != nil {
 		writeError(w, err)
@@ -101,15 +108,32 @@ func (h *SitesHandler) Export(w http.ResponseWriter, r *http.Request) {
 		writeError(w, sitesvc.ErrInvalidInput)
 		return
 	}
-	site, err := h.sites.Get(r.Context(), id)
+
+	if stream, ok := openActionStream(w, r); ok {
+		runStage(stream, r.Context(), sitesvc.StageExporting, func(ctx context.Context) (siteExportDocument, error) {
+			return h.siteExport(ctx, id)
+		})
+		return
+	}
+
+	doc, err := h.siteExport(r.Context(), id)
 	if err != nil {
 		writeError(w, err)
 		return
 	}
-	plainSecrets, err := h.secrets.DecryptForDeploy(r.Context(), id)
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="barn-%s.json"`, doc.Slug))
+	writeJSON(w, http.StatusOK, doc)
+}
+
+func (h *SitesHandler) siteExport(ctx context.Context, id uuid.UUID) (siteExportDocument, error) {
+	site, err := h.sites.Get(ctx, id)
 	if err != nil {
-		writeError(w, err)
-		return
+		return siteExportDocument{}, err
+	}
+	plainSecrets, err := h.secrets.DecryptForDeploy(ctx, id)
+	if err != nil {
+		return siteExportDocument{}, err
 	}
 
 	doc := siteExportDocument{
@@ -139,10 +163,7 @@ func (h *SitesHandler) Export(w http.ResponseWriter, r *http.Request) {
 	for _, key := range keys {
 		doc.Secrets = append(doc.Secrets, siteExportSecret{Key: key, Value: plainSecrets[key]})
 	}
-
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="barn-%s.json"`, site.Slug))
-	writeJSON(w, http.StatusOK, doc)
+	return doc, nil
 }
 
 func (h *SitesHandler) Update(w http.ResponseWriter, r *http.Request) {
@@ -158,6 +179,13 @@ func (h *SitesHandler) Update(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if stream, ok := openActionStream(w, r); ok {
+		runStage(stream, r.Context(), sitesvc.StageSaving, func(ctx context.Context) (sitesvc.SiteResponse, error) {
+			return h.sites.Update(ctx, id, req)
+		})
+		return
+	}
+
 	site, err := h.sites.Update(r.Context(), id, req)
 	if err != nil {
 		writeError(w, err)
@@ -170,6 +198,16 @@ func (h *SitesHandler) Delete(w http.ResponseWriter, r *http.Request) {
 	id, err := parseUUID(chi.URLParam(r, "id"))
 	if err != nil {
 		writeError(w, sitesvc.ErrInvalidInput)
+		return
+	}
+
+	if stream, ok := openActionStream(w, r); ok {
+		err := h.sites.Delete(stream.withContext(r.Context()), id)
+		if err != nil {
+			stream.fail(err, sitesvc.StageStopping)
+			return
+		}
+		stream.succeed(struct{}{})
 		return
 	}
 
@@ -230,20 +268,21 @@ func (h *SitesHandler) StreamContainerLogs(w http.ResponseWriter, r *http.Reques
 }
 
 func (h *SitesHandler) StartContainer(w http.ResponseWriter, r *http.Request) {
-	h.containerAction(w, r, h.sites.StartContainer)
+	h.containerAction(w, r, sitesvc.StageStarting, h.sites.StartContainer)
 }
 
 func (h *SitesHandler) StopContainer(w http.ResponseWriter, r *http.Request) {
-	h.containerAction(w, r, h.sites.StopContainer)
+	h.containerAction(w, r, sitesvc.StageStopping, h.sites.StopContainer)
 }
 
 func (h *SitesHandler) RestartContainer(w http.ResponseWriter, r *http.Request) {
-	h.containerAction(w, r, h.sites.RestartContainer)
+	h.containerAction(w, r, sitesvc.StageStopping, h.sites.RestartContainer)
 }
 
 func (h *SitesHandler) containerAction(
 	w http.ResponseWriter,
 	r *http.Request,
+	fallbackStage string,
 	fn func(context.Context, uuid.UUID) (sitesvc.ContainerActionResponse, error),
 ) {
 	id, err := parseUUID(chi.URLParam(r, "id"))
@@ -251,6 +290,17 @@ func (h *SitesHandler) containerAction(
 		writeError(w, sitesvc.ErrInvalidInput)
 		return
 	}
+
+	if stream, ok := openActionStream(w, r); ok {
+		resp, err := fn(stream.withContext(r.Context()), id)
+		if err != nil {
+			stream.fail(err, fallbackStage)
+			return
+		}
+		stream.succeed(resp)
+		return
+	}
+
 	resp, err := fn(r.Context(), id)
 	if err != nil {
 		writeError(w, err)

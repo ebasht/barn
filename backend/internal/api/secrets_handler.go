@@ -1,12 +1,14 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 
 	"github.com/go-chi/chi/v5"
 
 	secretpkg "github.com/ebash/barn/backend/internal/secrets"
+	sitesvc "github.com/ebash/barn/backend/internal/sites"
 )
 
 type SecretsHandler struct {
@@ -48,6 +50,13 @@ func (h *SecretsHandler) CreateMany(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if stream, ok := openActionStream(w, r); ok {
+		runStage(stream, r.Context(), sitesvc.StageSaving, func(ctx context.Context) ([]secretpkg.SecretResponse, error) {
+			return h.secrets.SetMany(ctx, siteID, req.Secrets)
+		})
+		return
+	}
+
 	rows, err := h.secrets.SetMany(r.Context(), siteID, req.Secrets)
 	if err != nil {
 		writeError(w, err)
@@ -70,6 +79,13 @@ func (h *SecretsHandler) Upsert(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if stream, ok := openActionStream(w, r); ok {
+		runStage(stream, r.Context(), sitesvc.StageSaving, func(ctx context.Context) (secretpkg.SecretResponse, error) {
+			return h.secrets.Set(ctx, siteID, key, req.Value)
+		})
+		return
+	}
+
 	row, err := h.secrets.Set(r.Context(), siteID, key, req.Value)
 	if err != nil {
 		writeError(w, err)
@@ -85,6 +101,13 @@ func (h *SecretsHandler) Delete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	key := chi.URLParam(r, "key")
+
+	if stream, ok := openActionStream(w, r); ok {
+		runStage(stream, r.Context(), sitesvc.StageDeleting, func(ctx context.Context) (struct{}, error) {
+			return struct{}{}, h.secrets.Delete(ctx, siteID, key)
+		})
+		return
+	}
 
 	if err := h.secrets.Delete(r.Context(), siteID, key); err != nil {
 		writeError(w, err)

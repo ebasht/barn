@@ -2,8 +2,10 @@
 
 import { useParams } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
+import { ActionProgress, beginActionProgress, isAbortError, useStreamSignals } from "@/components/ActionProgress";
 import { EnvVarList } from "@/components/EnvVarList";
 import { SiteTabs } from "@/components/SiteTabs";
+import { actionStages, type ActionProgressState } from "@/lib/action-progress";
 import { api, ApiError } from "@/lib/api";
 import { useI18n } from "@/lib/i18n/context";
 import type { CreateSiteRequest, EnvVar, Site } from "@/lib/types";
@@ -15,6 +17,8 @@ export default function SiteSettingsPage() {
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [progress, setProgress] = useState<ActionProgressState | null>(null);
+  const openStream = useStreamSignals();
 
   const [name, setName] = useState("");
   const [primaryUrl, setPrimaryUrl] = useState("");
@@ -72,6 +76,9 @@ export default function SiteSettingsPage() {
     e.preventDefault();
     setSaving(true);
     setSaved(false);
+    setError(null);
+    const request = openStream();
+    const onStage = beginActionProgress(setProgress, actionStages("save"));
     try {
       const domains = aliases
         .split("\n")
@@ -110,12 +117,18 @@ export default function SiteSettingsPage() {
           .filter((ev) => ev.key.trim())
           .map((ev) => ({ key: ev.key.trim(), value: ev.value }));
       }
-      await api.updateSite(id, body);
+      await api.streamUpdateSite(id, body, onStage, request.signal);
+      setProgress(null);
       setSaved(true);
       await load();
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : t("siteSettings.saveFailed"));
+      if (!isAbortError(err)) {
+        const message = err instanceof ApiError ? err.message : t("siteSettings.saveFailed");
+        await load();
+        setError(message);
+      }
     } finally {
+      request.finish();
       setSaving(false);
     }
   };
@@ -293,6 +306,12 @@ export default function SiteSettingsPage() {
         <button type="submit" className="btn" disabled={saving}>
           {saving ? t("common.saving") : t("siteSettings.saveSettings")}
         </button>
+        {progress && (
+          <ActionProgress
+            percent={progress.percent}
+            label={t(`progress.stages.${progress.current}`)}
+          />
+        )}
       </form>
     </div>
   );

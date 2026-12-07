@@ -104,17 +104,17 @@ func (s *Service) Create(ctx context.Context, req CreateSiteRequest) (SiteRespon
 	qtx := s.queries.WithTx(tx)
 
 	site, err := qtx.CreateSite(ctx, db.CreateSiteParams{
-		Name:            strings.TrimSpace(req.Name),
-		Slug:            slug,
-		PrimaryUrl:      primaryURL,
-		GitRepoUrl:      strings.TrimSpace(req.GitRepoURL),
-		GitBranch:       defaultStr(req.GitBranch, "main"),
-		DockerfilePath:  defaultStr(req.DockerfilePath, "Dockerfile"),
-		BuildContext:    defaultStr(req.BuildContext, "."),
-		ContainerPort:   containerPort,
-		HostPort:        pgtype.Int4{Valid: false},
-		NginxSslEnabled: nginxSSL,
-		NginxForceHttps: nginxForce,
+		Name:               strings.TrimSpace(req.Name),
+		Slug:               slug,
+		PrimaryUrl:         primaryURL,
+		GitRepoUrl:         strings.TrimSpace(req.GitRepoURL),
+		GitBranch:          defaultStr(req.GitBranch, "main"),
+		DockerfilePath:     defaultStr(req.DockerfilePath, "Dockerfile"),
+		BuildContext:       defaultStr(req.BuildContext, "."),
+		ContainerPort:      containerPort,
+		HostPort:           pgtype.Int4{Valid: false},
+		NginxSslEnabled:    nginxSSL,
+		NginxForceHttps:    nginxForce,
 		SiteType:           siteType,
 		DockerVolumeMounts: volumeLinesToText(req.DockerVolumeMounts),
 		DockerNamedVolumes: volumeLinesToText(req.DockerNamedVolumes),
@@ -207,17 +207,17 @@ func (s *Service) Update(ctx context.Context, id uuid.UUID, req UpdateSiteReques
 	qtx := s.queries.WithTx(tx)
 
 	site, err := qtx.UpdateSite(ctx, db.UpdateSiteParams{
-		ID:              id,
-		Name:            textPtr(req.Name),
-		PrimaryUrl:      textPtr(req.PrimaryURL),
-		GitRepoUrl:      textPtr(req.GitRepoURL),
-		GitBranch:       textPtr(req.GitBranch),
-		DockerfilePath:  textPtr(req.DockerfilePath),
-		BuildContext:    textPtr(req.BuildContext),
-		ContainerPort:   int4Opt(req.ContainerPort),
-		HostPort:        int4Opt(req.HostPort),
-		NginxSslEnabled: boolOpt(req.NginxSSLEnabled),
-		NginxForceHttps: boolOpt(req.NginxForceHTTPS),
+		ID:                 id,
+		Name:               textPtr(req.Name),
+		PrimaryUrl:         textPtr(req.PrimaryURL),
+		GitRepoUrl:         textPtr(req.GitRepoURL),
+		GitBranch:          textPtr(req.GitBranch),
+		DockerfilePath:     textPtr(req.DockerfilePath),
+		BuildContext:       textPtr(req.BuildContext),
+		ContainerPort:      int4Opt(req.ContainerPort),
+		HostPort:           int4Opt(req.HostPort),
+		NginxSslEnabled:    boolOpt(req.NginxSSLEnabled),
+		NginxForceHttps:    boolOpt(req.NginxForceHTTPS),
 		Status:             textPtr(req.Status),
 		DockerVolumeMounts: volumeTextPtr(req.DockerVolumeMounts),
 		DockerNamedVolumes: volumeTextPtr(req.DockerNamedVolumes),
@@ -259,45 +259,102 @@ func (s *Service) Update(ctx context.Context, id uuid.UUID, req UpdateSiteReques
 }
 
 func (s *Service) Delete(ctx context.Context, id uuid.UUID) error {
-	site, err := s.queries.GetSite(ctx, id)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return ErrNotFound
+	var site db.Site
+	// Every delete plan from deleteStageNames starts with stopping. The row is
+	// loaded inside that stage, and the remaining stages are chosen afterward.
+	if err := runActionStages(ctx, []actionStage{{
+		name: deleteStageNames(db.Site{})[0],
+		run: func(ctx context.Context) error {
+			loaded, err := s.queries.GetSite(ctx, id)
+			if err != nil {
+				if errors.Is(err, pgx.ErrNoRows) {
+					return ErrNotFound
+				}
+				return fmt.Errorf("get site: %w", err)
+			}
+			site = loaded
+			if err := s.docker.Stop(ctx, containerNamesForSite(site)...); err != nil {
+				s.logger.WarnContext(ctx, "stop container on site delete", "site_id", id, "error", err)
+			}
+			return nil
+		},
+	}}); err != nil {
+		return err
+	}
+
+	names := deleteStageNames(site)
+	stages := make([]actionStage, 0, len(names)-1)
+	for _, name := range names[1:] {
+		stages = append(stages, actionStage{
+			name: name,
+			run:  s.deleteStageRun(id, site, name),
+		})
+	}
+	return runActionStages(ctx, stages)
+}
+
+func (s *Service) deleteStageRun(id uuid.UUID, site db.Site, stage string) func(context.Context) error {
+	switch stage {
+	case StageRemovingProxy:
+		return s.removeProxyForDelete(id, site)
+	case StageRemovingCertificate:
+		return s.removeCertificateForDelete(id, site)
+	case StageDeleting:
+		return s.deleteRecordForDelete(id)
+	default:
+		return func(context.Context) error {
+			return fmt.Errorf("unknown delete stage %s", stage)
 		}
-		return fmt.Errorf("get site: %w", err)
 	}
+}
 
-	names := containerNamesForSite(site)
-	if err := s.docker.Stop(ctx, names...); err != nil {
-		s.logger.WarnContext(ctx, "stop container on site delete", "site_id", id, "error", err)
-	}
-
-	primary := extractHost(site.PrimaryUrl)
-	if IsWebSite(site.SiteType) {
-		configKey := primary
+func (s *Service) removeProxyForDelete(id uuid.UUID, site db.Site) func(context.Context) error {
+	return func(ctx context.Context) error {
+		if s.nginx == nil {
+			return nil
+		}
+		configKey := extractHost(site.PrimaryUrl)
 		if configKey == "" {
 			configKey = site.Slug
 		}
-		if s.nginx != nil {
-			if err := s.nginx.RemoveConfig(ctx, configKey); err != nil {
-				s.logger.WarnContext(ctx, "remove nginx config on site delete", "site_id", id, "error", err)
-			} else if err := s.nginx.TestConfig(ctx); err != nil {
-				s.logger.WarnContext(ctx, "nginx -t after site delete", "site_id", id, "error", err)
-			} else if err := s.nginx.Reload(ctx); err != nil {
-				s.logger.WarnContext(ctx, "nginx reload after site delete", "site_id", id, "error", err)
-			}
+		if err := s.nginx.RemoveConfig(ctx, configKey); err != nil {
+			s.logger.WarnContext(ctx, "remove nginx config on site delete", "site_id", id, "error", err)
+			return nil
 		}
-		if s.ssl != nil && primary != "" {
-			if err := s.ssl.DeleteCertificate(ctx, primary); err != nil {
-				s.logger.WarnContext(ctx, "delete certificate on site delete", "site_id", id, "domain", primary, "error", err)
-			}
+		if err := s.nginx.TestConfig(ctx); err != nil {
+			s.logger.WarnContext(ctx, "nginx -t after site delete", "site_id", id, "error", err)
+			return nil
 		}
+		if err := s.nginx.Reload(ctx); err != nil {
+			s.logger.WarnContext(ctx, "nginx reload after site delete", "site_id", id, "error", err)
+		}
+		return nil
 	}
+}
 
-	if err := s.queries.DeleteSite(ctx, id); err != nil {
-		return fmt.Errorf("delete site: %w", err)
+func (s *Service) removeCertificateForDelete(id uuid.UUID, site db.Site) func(context.Context) error {
+	return func(ctx context.Context) error {
+		if s.ssl == nil {
+			return nil
+		}
+		primary := extractHost(site.PrimaryUrl)
+		if primary == "" {
+			return nil
+		}
+		if err := s.ssl.DeleteCertificate(ctx, primary); err != nil {
+			s.logger.WarnContext(ctx, "delete certificate on site delete", "site_id", id, "domain", primary, "error", err)
+		}
+		return nil
 	}
-	return nil
+}
+
+func (s *Service) deleteRecordForDelete(id uuid.UUID) func(context.Context) error {
+	return func(ctx context.Context) error {
+		if err := s.queries.DeleteSite(ctx, id); err != nil {
+			return fmt.Errorf("delete site: %w", err)
+		}
+		return nil
+	}
 }
 
 func (s *Service) loadFull(ctx context.Context, site db.Site) (SiteResponse, error) {

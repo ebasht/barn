@@ -2,10 +2,12 @@
 
 import Link from "next/link";
 import { useParams } from "next/navigation";
-import { Fragment, useCallback, useEffect, useState } from "react";
+import { Fragment, useCallback, useEffect, useRef, useState } from "react";
+import { ActionProgress } from "@/components/ActionProgress";
 import { DeploymentLogStream } from "@/components/DeploymentLogStream";
 import { SiteTabs } from "@/components/SiteTabs";
 import { StatusBadge } from "@/components/StatusBadge";
+import { actionStages, deployProgressFromLogs } from "@/lib/action-progress";
 import { api, ApiError } from "@/lib/api";
 import { useI18n } from "@/lib/i18n/context";
 import { useIsMobile } from "@/lib/use-is-mobile";
@@ -20,6 +22,21 @@ export default function SiteDeploymentsPage() {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [deploying, setDeploying] = useState(false);
+  const [deployPostFailed, setDeployPostFailed] = useState(false);
+  const [failedDeployId, setFailedDeployId] = useState<string | null>(null);
+  const [logSnap, setLogSnap] = useState<{
+    deploymentId: string;
+    messages: string[];
+    status: string;
+  } | null>(null);
+  const sawActiveRef = useRef<string | null>(null);
+  const terminalRef = useRef<string | null>(null);
+  const onLogUpdate = useCallback(
+    (update: { deploymentId: string; messages: string[]; status: string }) => {
+      setLogSnap(update);
+    },
+    [],
+  );
 
   const load = useCallback(async () => {
     try {
@@ -44,18 +61,66 @@ export default function SiteDeploymentsPage() {
 
   const handleDeploy = async () => {
     setDeploying(true);
+    setDeployPostFailed(false);
+    setError(null);
     try {
       const dep = await api.deploySite(id);
+      sawActiveRef.current = dep.id;
+      setFailedDeployId(null);
       setSelectedId(dep.id);
       await load();
     } catch (e) {
-      setError(e instanceof ApiError ? e.message : t("site.deployFailed"));
+      const message = e instanceof ApiError ? e.message : t("site.deployFailed");
+      setDeployPostFailed(true);
+      await load();
+      setError(message);
     } finally {
       setDeploying(false);
     }
   };
 
   const selected = deployments.find((d) => d.id === selectedId);
+  if (selected && (selected.status === "pending" || selected.status === "running")) {
+    sawActiveRef.current = selected.id;
+  }
+
+  useEffect(() => {
+    if (selected?.status === "failed" && sawActiveRef.current === selected.id) {
+      setFailedDeployId(selected.id);
+    }
+  }, [selected]);
+
+  useEffect(() => {
+    if (!logSnap) return;
+    if (logSnap.status !== "failed" && logSnap.status !== "succeeded") return;
+    const watched = sawActiveRef.current === logSnap.deploymentId;
+    if (logSnap.status === "failed" && watched) {
+      setFailedDeployId(logSnap.deploymentId);
+    }
+    if (!watched) return;
+    const key = `${logSnap.deploymentId}:${logSnap.status}`;
+    if (terminalRef.current === key) return;
+    terminalRef.current = key;
+    void load();
+  }, [logSnap, load]);
+
+  const snap = logSnap?.deploymentId === selected?.id ? logSnap : null;
+  const logStatus = deploying ? "running" : (snap?.status ?? selected?.status ?? "pending");
+  const deployPlan = site ? actionStages("deploy", site) : [];
+  const selectedLive = selected?.status === "pending" || selected?.status === "running";
+  const heldFailure =
+    selected?.status === "failed" &&
+    (failedDeployId === selected.id || sawActiveRef.current === selected.id);
+  const showDeployBar =
+    deployPlan.length > 0 &&
+    (deployPostFailed ||
+      deploying ||
+      ((selectedLive || heldFailure) && logStatus !== "succeeded"));
+  const deploySnapshot = deployProgressFromLogs(
+    deployPlan,
+    deployPostFailed ? "failed" : logStatus,
+    deploying || deployPostFailed ? [] : (snap?.messages ?? []),
+  );
 
   const logsPanel = selected ? (
     <>
@@ -67,6 +132,7 @@ export default function SiteDeploymentsPage() {
         key={selected.id}
         deploymentId={selected.id}
         initialStatus={selected.status}
+        onUpdate={onLogUpdate}
       />
     </>
   ) : (
@@ -92,6 +158,12 @@ export default function SiteDeploymentsPage() {
           {deploying ? t("site.starting") : t("siteDeployments.newDeployment")}
         </button>
       </div>
+      {showDeployBar && deploySnapshot.current ? (
+        <ActionProgress
+          percent={deploySnapshot.percent}
+          label={t(`progress.stages.${deploySnapshot.current}`)}
+        />
+      ) : null}
 
       <SiteTabs siteId={id} active="deployments" />
       {error && <div className="alert alert-error">{error}</div>}

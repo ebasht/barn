@@ -66,6 +66,12 @@ import type {
   ServerInstallationLog,
 } from "./types";
 
+import {
+  parseSseBlock,
+  parseSseBuffer,
+  type SseFrame,
+  type StageEvent,
+} from "./action-progress";
 import { resolveApiBase } from "./api-base";
 import { resolveRemoteApiPath } from "./remote-api-target";
 
@@ -138,6 +144,147 @@ async function request<T>(
   return res.json() as Promise<T>;
 }
 
+function withStream(path: string): string {
+  return `${path}${path.includes("?") ? "&" : "?"}stream=1`;
+}
+
+async function responseErrorMessage(res: Response): Promise<string> {
+  let message = res.statusText;
+  try {
+    const body = await res.json();
+    if (body?.error) message = body.error;
+  } catch {
+    /* ignore */
+  }
+  return message;
+}
+
+function applySseFrame<T>(
+  frame: SseFrame,
+  onStage: (event: StageEvent) => void,
+  state: { result: T | undefined; sawResult: boolean; failure: string | null },
+): void {
+  let payload: unknown = undefined;
+  if (frame.data) {
+    try {
+      payload = JSON.parse(frame.data);
+    } catch {
+      throw new ApiError("Invalid progress event", 0);
+    }
+  }
+
+  if (frame.event === "stage") {
+    const data = payload as Partial<StageEvent> | null;
+    if (!data || typeof data.stage !== "string" || (data.phase !== "start" && data.phase !== "done" && data.phase !== "error")) {
+      return;
+    }
+    onStage({ stage: data.stage, phase: data.phase, error: data.error });
+    if (data.phase === "error") {
+      state.failure = data.error || state.failure || "failed";
+    }
+    return;
+  }
+
+  if (frame.event === "result") {
+    state.sawResult = true;
+    state.result = payload as T;
+    return;
+  }
+
+  if (frame.event === "done") {
+    const data = payload as { status?: string; error?: string } | null;
+    if (data?.status === "failed") {
+      state.failure = data.error || state.failure || "failed";
+    }
+  }
+}
+
+/** POST/PATCH/DELETE/GET action with Accept: text/event-stream. JSON callers stay on `request`. */
+async function streamJsonAction<T>(
+  path: string,
+  init: RequestInit,
+  onStage: (event: StageEvent) => void,
+): Promise<T> {
+  const res = await fetch(apiURL(withStream(path)), {
+    ...init,
+    cache: "no-store",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "text/event-stream",
+      ...authHeaders(),
+      ...init.headers,
+    },
+  });
+
+  if (res.status === 401) {
+    clearApiToken();
+    notifyAuthLogout();
+    throw new ApiError("Invalid or missing API token", 401);
+  }
+
+  if (!res.ok) {
+    throw new ApiError(await responseErrorMessage(res), res.status);
+  }
+
+  const contentType = res.headers.get("content-type") ?? "";
+  if (contentType.includes("application/json")) {
+    if (res.status === 204) return undefined as T;
+    return (await res.json()) as T;
+  }
+
+  if (!res.body) return undefined as T;
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let raw = "";
+  let pending = "";
+  let framesSeen = 0;
+  const state: { result: T | undefined; sawResult: boolean; failure: string | null } = {
+    result: undefined,
+    sawResult: false,
+    failure: null,
+  };
+
+  const consume = (buffer: string, flush: boolean) => {
+    const parsed = parseSseBuffer(buffer);
+    framesSeen += parsed.frames.length;
+    for (const frame of parsed.frames) applySseFrame(frame, onStage, state);
+    if (!flush) return parsed.rest;
+    if (parsed.rest.trim()) {
+      const frame = parseSseBlock(parsed.rest);
+      if (frame?.data) {
+        framesSeen += 1;
+        applySseFrame(frame, onStage, state);
+      }
+    }
+    return "";
+  };
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    const chunk = decoder.decode(value, { stream: true });
+    raw += chunk;
+    pending = consume(pending + chunk, false);
+  }
+  const tail = decoder.decode();
+  raw += tail;
+  consume(pending + tail, true);
+
+  if (state.failure) throw new ApiError(state.failure, res.status);
+  if (!state.sawResult && framesSeen === 0) {
+    const trimmed = raw.trim();
+    if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+      try {
+        return JSON.parse(trimmed) as T;
+      } catch {
+        throw new ApiError("Invalid progress event", res.status);
+      }
+    }
+  }
+  return state.result as T;
+}
+
 function streamURL(path: string): string {
   const url = new URL(apiURL(path));
   const token = getApiToken();
@@ -196,11 +343,29 @@ export const api = {
   exportSite: (id: string) =>
     request<SiteExportDocument>(`/api/sites/${id}/export`),
 
+  streamExportSite: (id: string, onStage: (event: StageEvent) => void, signal?: AbortSignal) =>
+    streamJsonAction<SiteExportDocument>(
+      `/api/sites/${id}/export`,
+      { method: "GET", signal },
+      onStage,
+    ),
+
   createSite: (body: CreateSiteRequest) =>
     request<Site>("/api/sites", {
       method: "POST",
       body: JSON.stringify(body),
     }).then(normalizeSite),
+
+  streamCreateSite: (
+    body: CreateSiteRequest,
+    onStage: (event: StageEvent) => void,
+    signal?: AbortSignal,
+  ) =>
+    streamJsonAction<Site>(
+      "/api/sites",
+      { method: "POST", body: JSON.stringify(body), signal },
+      onStage,
+    ).then(normalizeSite),
 
   updateSite: (id: string, body: Partial<CreateSiteRequest>) =>
     request<Site>(`/api/sites/${id}`, {
@@ -208,8 +373,23 @@ export const api = {
       body: JSON.stringify(body),
     }).then(normalizeSite),
 
+  streamUpdateSite: (
+    id: string,
+    body: Partial<CreateSiteRequest>,
+    onStage: (event: StageEvent) => void,
+    signal?: AbortSignal,
+  ) =>
+    streamJsonAction<Site>(
+      `/api/sites/${id}`,
+      { method: "PATCH", body: JSON.stringify(body), signal },
+      onStage,
+    ).then(normalizeSite),
+
   deleteSite: (id: string) =>
     request<void>(`/api/sites/${id}`, { method: "DELETE" }),
+
+  streamDeleteSite: (id: string, onStage: (event: StageEvent) => void, signal?: AbortSignal) =>
+    streamJsonAction<void>(`/api/sites/${id}`, { method: "DELETE", signal }, onStage),
 
   deploySite: (id: string) =>
     request<Deployment>(`/api/sites/${id}/deploy`, { method: "POST" }),
@@ -228,16 +408,53 @@ export const api = {
       body: JSON.stringify({ secrets }),
     }),
 
+  streamSetSecrets: (
+    siteId: string,
+    secrets: Record<string, string>,
+    onStage: (event: StageEvent) => void,
+    signal?: AbortSignal,
+  ) =>
+    streamJsonAction<SecretMeta[]>(
+      `/api/sites/${siteId}/secrets`,
+      { method: "POST", body: JSON.stringify({ secrets }), signal },
+      onStage,
+    ),
+
   upsertSecret: (siteId: string, key: string, value: string) =>
     request<SecretMeta>(`/api/sites/${siteId}/secrets/${encodeURIComponent(key)}`, {
       method: "PUT",
       body: JSON.stringify({ value }),
     }),
 
+  streamUpsertSecret: (
+    siteId: string,
+    key: string,
+    value: string,
+    onStage: (event: StageEvent) => void,
+    signal?: AbortSignal,
+  ) =>
+    streamJsonAction<SecretMeta>(
+      `/api/sites/${siteId}/secrets/${encodeURIComponent(key)}`,
+      { method: "PUT", body: JSON.stringify({ value }), signal },
+      onStage,
+    ),
+
   deleteSecret: (siteId: string, key: string) =>
     request<void>(
       `/api/sites/${siteId}/secrets/${encodeURIComponent(key)}`,
       { method: "DELETE" },
+    ),
+
+  streamDeleteSecret: (
+    siteId: string,
+    key: string,
+    onStage: (event: StageEvent) => void,
+    signal?: AbortSignal,
+  ) =>
+    streamJsonAction<void>(
+      `/api/sites/${siteId}/secrets/${encodeURIComponent(key)}`,
+      { method: "DELETE", signal },
+      onStage,
     ),
 
   streamDeploymentLogs: (deploymentId: string) =>
@@ -268,11 +485,44 @@ export const api = {
   startSiteContainer: (id: string) =>
     request<ContainerActionResult>(`/api/sites/${id}/container/start`, { method: "POST" }),
 
+  streamStartSiteContainer: (
+    id: string,
+    onStage: (event: StageEvent) => void,
+    signal?: AbortSignal,
+  ) =>
+    streamJsonAction<ContainerActionResult>(
+      `/api/sites/${id}/container/start`,
+      { method: "POST", signal },
+      onStage,
+    ),
+
   stopSiteContainer: (id: string) =>
     request<ContainerActionResult>(`/api/sites/${id}/container/stop`, { method: "POST" }),
 
+  streamStopSiteContainer: (
+    id: string,
+    onStage: (event: StageEvent) => void,
+    signal?: AbortSignal,
+  ) =>
+    streamJsonAction<ContainerActionResult>(
+      `/api/sites/${id}/container/stop`,
+      { method: "POST", signal },
+      onStage,
+    ),
+
   restartSiteContainer: (id: string) =>
     request<ContainerActionResult>(`/api/sites/${id}/container/restart`, { method: "POST" }),
+
+  streamRestartSiteContainer: (
+    id: string,
+    onStage: (event: StageEvent) => void,
+    signal?: AbortSignal,
+  ) =>
+    streamJsonAction<ContainerActionResult>(
+      `/api/sites/${id}/container/restart`,
+      { method: "POST", signal },
+      onStage,
+    ),
 
   createQRSession: () =>
     request<{ code: string; expires_at: string }>("/api/auth/qr", { method: "POST" }),

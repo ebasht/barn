@@ -169,6 +169,35 @@
   .site-health-metrics > div { padding: .5rem 0; border-left: 0; border-bottom: 1px solid var(--border); }
 }
 
+.action-progress {
+  position: static;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 0.35rem;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  margin: 0.75rem 0 1rem;
+}
+.action-progress-track {
+  height: 0.5rem;
+  width: 100%;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface-hover);
+}
+.action-progress-fill {
+  height: 100%;
+  background: var(--accent);
+  transition: none;
+}
+.action-progress-label {
+  color: var(--muted);
+  font-size: 0.8125rem;
+}
+
 * {
   box-sizing: border-box;
 }

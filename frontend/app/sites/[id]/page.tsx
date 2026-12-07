@@ -2,11 +2,14 @@
 
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { ActionProgress, beginActionProgress, isAbortError, useStreamSignals } from "@/components/ActionProgress";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
+import { useDeploymentLogFeed } from "@/components/DeploymentLogStream";
 import { SiteHealthPanel } from "@/components/SiteHealthPanel";
 import { SiteTabs } from "@/components/SiteTabs";
 import { StatusBadge } from "@/components/StatusBadge";
+import { actionStages, deployProgressFromLogs, type ActionProgressState } from "@/lib/action-progress";
 import { api, ApiError } from "@/lib/api";
 import { useI18n } from "@/lib/i18n/context";
 import { downloadSiteExport } from "@/lib/site-import";
@@ -27,6 +30,14 @@ export default function SiteDetailPage() {
   const [healthRefreshKey, setHealthRefreshKey] = useState(0);
   const [pendingAction, setPendingAction] = useState<PendingAction | null>(null);
   const [exporting, setExporting] = useState(false);
+  const [actionProgress, setActionProgress] = useState<ActionProgressState | null>(null);
+  const [deployPostFailed, setDeployPostFailed] = useState(false);
+  const [failedDeployId, setFailedDeployId] = useState<string | null>(null);
+  const activeDeployIdRef = useRef<string | null>(null);
+  const deployTerminalRef = useRef<string | null>(null);
+  const deployErrorRef = useRef<string | null>(null);
+  const actionErrorRef = useRef<string | null>(null);
+  const openStream = useStreamSignals();
 
   const load = useCallback(async () => {
     try {
@@ -35,10 +46,17 @@ export default function SiteDetailPage() {
         api.listDeployments(id),
         api.getSiteHealth(id).catch(() => null),
       ]);
+      const dep = deps[0] ?? null;
       setSite(s);
-      setLatestDep(deps[0] ?? null);
+      setLatestDep(dep);
       setContainerState(health?.container ?? null);
-      setError(null);
+      if (actionErrorRef.current) {
+        setError(actionErrorRef.current);
+      } else if (dep && dep.status === "failed" && deployErrorRef.current === dep.id) {
+        setError(dep.message);
+      } else {
+        setError(null);
+      }
     } catch (e) {
       setError(e instanceof ApiError ? e.message : t("site.loadFailed"));
     }
@@ -51,6 +69,19 @@ export default function SiteDetailPage() {
   const deploymentActive =
     latestDep?.status === "pending" || latestDep?.status === "running";
 
+  if (latestDep && deploymentActive) {
+    activeDeployIdRef.current = latestDep.id;
+  }
+
+  const watchDeployId =
+    latestDep &&
+    (deploymentActive ||
+      failedDeployId === latestDep.id ||
+      (latestDep.status === "failed" && activeDeployIdRef.current === latestDep.id))
+      ? latestDep.id
+      : null;
+  const deployFeed = useDeploymentLogFeed(watchDeployId, latestDep?.status);
+
   useEffect(() => {
     if (!deploymentActive) return;
     const timer = window.setInterval(() => void load(), 2_000);
@@ -62,15 +93,51 @@ export default function SiteDetailPage() {
     setHealthRefreshKey((k) => k + 1);
   }, [load]);
 
+  useEffect(() => {
+    if (latestDep?.status === "failed" && activeDeployIdRef.current === latestDep.id) {
+      setFailedDeployId(latestDep.id);
+      if (latestDep.message && deployErrorRef.current !== latestDep.id) {
+        deployErrorRef.current = latestDep.id;
+        setError(latestDep.message);
+      }
+    }
+    if (latestDep?.status === "succeeded") {
+      setFailedDeployId((current) => (current === latestDep.id ? null : current));
+    }
+  }, [latestDep]);
+
+  useEffect(() => {
+    if (!deployFeed.deploymentId) return;
+    if (deployFeed.status !== "succeeded" && deployFeed.status !== "failed") return;
+    if (deployFeed.status === "failed") setFailedDeployId(deployFeed.deploymentId);
+    if (deployFeed.status === "failed") deployErrorRef.current = deployFeed.deploymentId;
+    if (deployFeed.status === "succeeded") {
+      setFailedDeployId((current) => (current === deployFeed.deploymentId ? null : current));
+      setDeployPostFailed(false);
+      if (deployErrorRef.current === deployFeed.deploymentId) deployErrorRef.current = null;
+    }
+    const key = `${deployFeed.deploymentId}:${deployFeed.status}`;
+    if (deployTerminalRef.current === key) return;
+    deployTerminalRef.current = key;
+    void refreshAfterAction();
+  }, [deployFeed.deploymentId, deployFeed.status, refreshAfterAction]);
+
   const handleDeploy = async () => {
     setDeploying(true);
+    setDeployPostFailed(false);
+    setFailedDeployId(null);
+    deployErrorRef.current = null;
+    setError(null);
     try {
       const dep = await api.deploySite(id);
+      activeDeployIdRef.current = dep.id;
       setLatestDep(dep);
-      setError(null);
       await refreshAfterAction();
     } catch (e) {
-      setError(e instanceof ApiError ? e.message : t("site.deployFailed"));
+      const message = e instanceof ApiError ? e.message : t("site.deployFailed");
+      setDeployPostFailed(true);
+      await refreshAfterAction();
+      setError(message);
     } finally {
       setDeploying(false);
     }
@@ -78,41 +145,78 @@ export default function SiteDetailPage() {
 
   const handleExport = async () => {
     setExporting(true);
+    deployErrorRef.current = null;
+    actionErrorRef.current = null;
     setError(null);
+    const request = openStream();
+    const onStage = beginActionProgress(setActionProgress, actionStages("export"));
     try {
-      const doc = await api.exportSite(id);
+      const doc = await api.streamExportSite(id, onStage, request.signal);
       downloadSiteExport(doc);
+      actionErrorRef.current = null;
+      setActionProgress(null);
     } catch (e) {
-      setError(e instanceof ApiError ? e.message : t("siteImport.exportFailed"));
+      if (isAbortError(e)) return;
+      const message = e instanceof ApiError ? e.message : t("siteImport.exportFailed");
+      actionErrorRef.current = message;
+      await refreshAfterAction();
+      setError(message);
     } finally {
+      request.finish();
       setExporting(false);
     }
   };
 
   const runContainerAction = async (action: "start" | "stop" | "restart") => {
     setContainerBusy(action);
+    deployErrorRef.current = null;
+    actionErrorRef.current = null;
     setError(null);
+    const request = openStream();
+    const onStage = beginActionProgress(setActionProgress, actionStages(action));
     try {
-      if (action === "start") await api.startSiteContainer(id);
-      else if (action === "stop") await api.stopSiteContainer(id);
-      else await api.restartSiteContainer(id);
+      if (action === "start") await api.streamStartSiteContainer(id, onStage, request.signal);
+      else if (action === "stop") await api.streamStopSiteContainer(id, onStage, request.signal);
+      else await api.streamRestartSiteContainer(id, onStage, request.signal);
+      actionErrorRef.current = null;
+      setActionProgress(null);
       await refreshAfterAction();
     } catch (e) {
-      setError(e instanceof ApiError ? e.message : t("site.containerActionFailed"));
+      if (isAbortError(e)) return;
+      const message = e instanceof ApiError ? e.message : t("site.containerActionFailed");
+      actionErrorRef.current = message;
+      await refreshAfterAction();
+      setError(message);
     } finally {
+      request.finish();
       setContainerBusy(null);
     }
   };
 
   const runDelete = async () => {
     setContainerBusy("delete");
+    deployErrorRef.current = null;
+    actionErrorRef.current = null;
     setError(null);
+    const request = openStream();
+    const onStage = beginActionProgress(
+      setActionProgress,
+      actionStages("delete", { site_type: site?.site_type, primary_url: site?.primary_url }),
+    );
     try {
-      await api.deleteSite(id);
+      await api.streamDeleteSite(id, onStage, request.signal);
+      actionErrorRef.current = null;
+      setActionProgress(null);
       router.push("/sites");
     } catch (e) {
-      setError(e instanceof ApiError ? e.message : t("site.loadFailed"));
+      if (isAbortError(e)) return;
+      const message = e instanceof ApiError ? e.message : t("site.loadFailed");
+      actionErrorRef.current = message;
+      await refreshAfterAction();
+      setError(message);
       setContainerBusy(null);
+    } finally {
+      request.finish();
     }
   };
 
@@ -170,6 +274,29 @@ export default function SiteDetailPage() {
   const stateKnown = containerState !== null;
   const busy = deploying || deploymentActive || containerBusy !== null;
   const pendingCopy = pendingAction ? confirmCopy(pendingAction, site.name) : null;
+  const inFlightDeploy = deploying && !deploymentActive;
+  const deployStatus = deployPostFailed
+    ? "failed"
+    : inFlightDeploy
+      ? "running"
+      : deployFeed.deploymentId === latestDep?.id
+        ? deployFeed.status
+        : (latestDep?.status ?? "pending");
+  const watchedDeployFailure =
+    latestDep?.status === "failed" &&
+    (failedDeployId === latestDep.id || activeDeployIdRef.current === latestDep.id);
+  const showDeployBar =
+    actionProgress === null &&
+    (deployPostFailed ||
+      inFlightDeploy ||
+      ((deploymentActive || watchedDeployFailure) && deployStatus !== "succeeded"));
+  const deploySnapshot = deployProgressFromLogs(
+    actionStages("deploy", site),
+    deployStatus,
+    deployPostFailed || inFlightDeploy || deployFeed.deploymentId !== latestDep?.id
+      ? []
+      : deployFeed.messages,
+  );
 
   return (
     <div className="site-overview-page">
@@ -229,6 +356,18 @@ export default function SiteDetailPage() {
           </details>
         </div>
       </div>
+
+      {actionProgress ? (
+        <ActionProgress
+          percent={actionProgress.percent}
+          label={t(`progress.stages.${actionProgress.current}`)}
+        />
+      ) : showDeployBar && deploySnapshot.current ? (
+        <ActionProgress
+          percent={deploySnapshot.percent}
+          label={t(`progress.stages.${deploySnapshot.current}`)}
+        />
+      ) : null}
 
       <SiteTabs siteId={id} active="overview" />
 

@@ -2,25 +2,30 @@
 
 import { useEffect, useRef, useState } from "react";
 import { api } from "@/lib/api";
+import { stripStepPrefix } from "@/lib/action-progress";
 import { useI18n } from "@/lib/i18n/context";
 import { useLogViewerScroll } from "@/lib/use-log-viewer-scroll";
 import type { DeploymentLog } from "@/lib/types";
 
-export function DeploymentLogStream({
-  deploymentId,
-  initialStatus,
-}: {
-  deploymentId: string;
-  initialStatus?: string;
-}) {
-  const { t, formatTime } = useI18n();
+export function useDeploymentLogFeed(deploymentId: string | null, initialStatus?: string) {
   const [logs, setLogs] = useState<DeploymentLog[]>([]);
   const [status, setStatus] = useState(initialStatus ?? "pending");
-  const viewerRef = useRef<HTMLDivElement>(null);
+  const [followedId, setFollowedId] = useState<string | null>(null);
+  const initialStatusRef = useRef(initialStatus);
+  initialStatusRef.current = initialStatus;
 
   useEffect(() => {
+    const seeded = initialStatusRef.current ?? "pending";
+    if (!deploymentId) {
+      setLogs([]);
+      setStatus(seeded);
+      setFollowedId(null);
+      return;
+    }
+
     setLogs([]);
-    setStatus(initialStatus ?? "pending");
+    setStatus(seeded);
+    setFollowedId(deploymentId);
     const es = api.streamDeploymentLogs(deploymentId);
 
     es.addEventListener("log", (ev) => {
@@ -38,7 +43,7 @@ export function DeploymentLogStream({
     es.addEventListener("done", (ev) => {
       try {
         const data = JSON.parse((ev as MessageEvent).data) as { status: string };
-        setStatus(data.status);
+        if (data.status) setStatus(data.status);
       } catch {
         /* ignore */
       }
@@ -49,6 +54,37 @@ export function DeploymentLogStream({
 
     return () => es.close();
   }, [deploymentId]);
+
+  return {
+    deploymentId: followedId,
+    logs,
+    messages: logs.map((log) => log.message),
+    status,
+  };
+}
+
+export function DeploymentLogStream({
+  deploymentId,
+  initialStatus,
+  onUpdate,
+}: {
+  deploymentId: string;
+  initialStatus?: string;
+  onUpdate?: (update: { deploymentId: string; messages: string[]; status: string }) => void;
+}) {
+  const { t, formatTime } = useI18n();
+  const { logs, status } = useDeploymentLogFeed(deploymentId, initialStatus);
+  const viewerRef = useRef<HTMLDivElement>(null);
+  const onUpdateRef = useRef(onUpdate);
+  onUpdateRef.current = onUpdate;
+
+  useEffect(() => {
+    onUpdateRef.current?.({
+      deploymentId,
+      messages: logs.map((log) => log.message),
+      status,
+    });
+  }, [deploymentId, logs, status]);
 
   useLogViewerScroll(viewerRef, logs.length);
 
@@ -74,7 +110,7 @@ export function DeploymentLogStream({
         )}
         {logs.map((log) => (
           <div key={log.id} className={`log-line-${log.level}`}>
-            [{formatTime(log.created_at)}] {log.message}
+            [{formatTime(log.created_at)}] {stripStepPrefix(log.message)}
           </div>
         ))}
       </div>

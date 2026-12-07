@@ -1,7 +1,8 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useState } from "react";
+import { Fragment, useCallback, useEffect, useState } from "react";
+import { ActionProgress, beginActionProgress, isAbortError, useStreamSignals } from "@/components/ActionProgress";
 import { BillingExpiryPanel } from "@/components/BillingExpiryPanel";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { HealthBadge } from "@/components/HealthBadge";
@@ -11,6 +12,7 @@ import { ServerStatusPanel } from "@/components/ServerStatusPanel";
 import { SiteJsonActions } from "@/components/SiteJsonActions";
 import { StatusBadge } from "@/components/StatusBadge";
 import { ScopeHeading } from "@/components/ScopeHeading";
+import { actionStages, type ActionProgressState } from "@/lib/action-progress";
 import { api, ApiError } from "@/lib/api";
 import { useBarnScope } from "@/lib/barn-scope-context";
 import { useI18n } from "@/lib/i18n/context";
@@ -75,7 +77,10 @@ function LocalSitesPage() {
   const [loading, setLoading] = useState(true);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [pendingDelete, setPendingDelete] = useState<SiteListItem | null>(null);
+  const [actionProgress, setActionProgress] = useState<ActionProgressState | null>(null);
+  const [progressSiteId, setProgressSiteId] = useState<string | null>(null);
   const [query, setQuery] = useState("");
+  const openStream = useStreamSignals();
 
   const loadSites = useCallback(async () => {
     try {
@@ -110,15 +115,28 @@ function LocalSitesPage() {
   }, [loadHealth, loadSites]);
 
   const runDelete = async (site: SiteListItem) => {
+    setPendingDelete(null);
     setDeletingId(site.id);
+    setProgressSiteId(site.id);
     setError(null);
+    const request = openStream();
+    const onStage = beginActionProgress(
+      setActionProgress,
+      actionStages("delete", { site_type: site.site_type, primary_url: site.primary_url }),
+    );
     try {
-      await api.deleteSite(site.id);
-      setPendingDelete(null);
+      await api.streamDeleteSite(site.id, onStage, request.signal);
+      setActionProgress(null);
+      setProgressSiteId(null);
       setSites((prev) => prev.filter((s) => s.id !== site.id));
     } catch (e: unknown) {
-      setError(e instanceof ApiError ? e.message : t("sites.deleteFailed"));
+      if (isAbortError(e)) return;
+      const message = e instanceof ApiError ? e.message : t("sites.deleteFailed");
+      await loadSites();
+      await loadHealth();
+      setError(message);
     } finally {
+      request.finish();
       setDeletingId(null);
     }
   };
@@ -207,7 +225,8 @@ function LocalSitesPage() {
             </thead>
             <tbody>
               {visibleSites.map((site) => (
-                <tr key={site.id}>
+                <Fragment key={site.id}>
+                <tr>
                   <td>
                     <div className="site-name-cell">
                       <span className={`site-type-icon site-type-icon-${site.site_type}`} aria-hidden>
@@ -267,6 +286,17 @@ function LocalSitesPage() {
                     </details>
                   </td>
                 </tr>
+                {progressSiteId === site.id && actionProgress && (
+                  <tr className="site-row-progress">
+                    <td colSpan={6}>
+                      <ActionProgress
+                        percent={actionProgress.percent}
+                        label={t(`progress.stages.${actionProgress.current}`)}
+                      />
+                    </td>
+                  </tr>
+                )}
+                </Fragment>
               ))}
             </tbody>
           </table>

@@ -1147,6 +1147,31 @@ export const en = {
     pairingCodeFailed: "Failed to generate pairing code",
     pairingCodeExpires: "Expires {time}",
   },
+  progress: {
+    stages: {
+      starting: "Starting",
+      checking: "Checking container",
+      stopping: "Stopping",
+      removing_proxy: "Removing proxy",
+      removing_certificate: "Removing certificate",
+      deleting: "Deleting",
+      exporting: "Exporting",
+      saving: "Saving",
+      creating: "Creating",
+      cloning: "Cloning",
+      building: "Building",
+      allocating_port: "Allocating port",
+      host_network: "Host network",
+      writing_nginx: "Writing nginx",
+      testing_nginx: "Testing nginx",
+      reloading_nginx: "Reloading nginx",
+      issuing_ssl: "Issuing certificate",
+      updating_nginx_https: "Updating nginx for HTTPS",
+      testing_nginx_https: "Testing nginx (HTTPS)",
+      reloading_nginx_https: "Reloading nginx (HTTPS)",
+      cleaning: "Cleaning",
+    },
+  },
 } as const;
 
 type DeepStringRecord<T> = {

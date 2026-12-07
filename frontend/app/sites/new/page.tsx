@@ -3,9 +3,11 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
+import { ActionProgress, beginActionProgress, isAbortError, useStreamSignals } from "@/components/ActionProgress";
 import { EnvVarList } from "@/components/EnvVarList";
 import { KeyValueEditor } from "@/components/KeyValueEditor";
 import { SiteJsonActions } from "@/components/SiteJsonActions";
+import { markStageDone, wizardStages, type ActionProgressState } from "@/lib/action-progress";
 import { api, ApiError } from "@/lib/api";
 import { useI18n } from "@/lib/i18n/context";
 import type { WizardState } from "@/lib/types";
@@ -42,6 +44,8 @@ export default function NewSiteWizardPage() {
   const [data, setData] = useState<WizardState>(initialState);
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [progress, setProgress] = useState<ActionProgressState | null>(null);
+  const openStream = useStreamSignals();
 
   const stepKeys = data.siteType === "telegram_bot" ? BOT_STEP_KEYS : WEB_STEP_KEYS;
   const stepKey = stepKeys[step] as StepKey;
@@ -62,49 +66,68 @@ export default function NewSiteWizardPage() {
   const handleDeploy = async () => {
     setSubmitting(true);
     setError(null);
-    try {
-      const domains =
-        data.siteType === "web"
-          ? data.aliases
-              .filter((a) => a.trim())
-              .map((domain) => ({ domain: domain.trim(), is_primary: false }))
-          : [];
-
-      const site = await api.createSite({
-        name: data.name,
-        slug: data.slug || undefined,
+    const domains =
+      data.siteType === "web"
+        ? data.aliases
+            .filter((a) => a.trim())
+            .map((domain) => ({ domain: domain.trim(), is_primary: false }))
+        : [];
+    const secrets: Record<string, string> = {};
+    for (const s of data.secrets) {
+      const key = s.key.trim();
+      if (key && s.value) secrets[key] = s.value;
+    }
+    const writeSecrets = Object.keys(secrets).length > 0;
+    const onStage = beginActionProgress(
+      setProgress,
+      wizardStages({
         site_type: data.siteType,
-        primary_url:
-          data.siteType === "web" ? data.primaryUrl : data.primaryUrl || "",
-        git_repo_url: data.gitRepoUrl,
-        git_branch: data.gitBranch,
-        dockerfile_path: data.dockerfilePath,
-        build_context: data.buildContext,
-        container_port:
-          data.siteType === "telegram_bot" ? undefined : data.containerPort,
         docker_network_host: data.dockerNetworkHost,
-        nginx_ssl_enabled:
-          data.siteType === "web" ? data.nginxSslEnabled : false,
-        nginx_force_https:
-          data.siteType === "web" ? data.nginxForceHttps : false,
-        domains,
-        env_vars: data.envVars.filter((e) => e.key.trim()),
-      });
+        nginx_ssl_enabled: data.siteType === "web" ? data.nginxSslEnabled : false,
+        writeSecrets,
+      }),
+    );
+    const request = openStream();
+    try {
+      const site = await api.streamCreateSite(
+        {
+          name: data.name,
+          slug: data.slug || undefined,
+          site_type: data.siteType,
+          primary_url:
+            data.siteType === "web" ? data.primaryUrl : data.primaryUrl || "",
+          git_repo_url: data.gitRepoUrl,
+          git_branch: data.gitBranch,
+          dockerfile_path: data.dockerfilePath,
+          build_context: data.buildContext,
+          container_port:
+            data.siteType === "telegram_bot" ? undefined : data.containerPort,
+          docker_network_host: data.dockerNetworkHost,
+          nginx_ssl_enabled:
+            data.siteType === "web" ? data.nginxSslEnabled : false,
+          nginx_force_https:
+            data.siteType === "web" ? data.nginxForceHttps : false,
+          domains,
+          env_vars: data.envVars.filter((e) => e.key.trim()),
+        },
+        onStage,
+        request.signal,
+      );
+      setProgress((current) => (current ? markStageDone(current, "creating") : current));
 
-      const secrets: Record<string, string> = {};
-      for (const s of data.secrets) {
-        const key = s.key.trim();
-        if (key && s.value) secrets[key] = s.value;
-      }
-      if (Object.keys(secrets).length > 0) {
-        await api.setSecrets(site.id, secrets);
+      if (writeSecrets) {
+        await api.streamSetSecrets(site.id, secrets, onStage, request.signal);
+        setProgress((current) => (current ? markStageDone(current, "saving") : current));
       }
 
       await api.deploySite(site.id);
       router.push(`/sites/${site.id}/deployments`);
     } catch (e) {
+      if (isAbortError(e)) return;
       setError(e instanceof ApiError ? e.message : t("wizard.createFailed"));
       setSubmitting(false);
+    } finally {
+      request.finish();
     }
   };
 
@@ -162,6 +185,12 @@ export default function NewSiteWizardPage() {
           {t("common.cancel")}
         </Link>
       </div>
+      {progress && (
+        <ActionProgress
+          percent={progress.percent}
+          label={t(`progress.stages.${progress.current}`)}
+        />
+      )}
     </div>
   );
 }
