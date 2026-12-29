@@ -14,17 +14,19 @@ import (
 )
 
 type RealManager struct {
-	logger     *slog.Logger
-	available  string
-	enabled    string
-	host       *hostexec.Runner
-	configTmpl *template.Template
+	logger            *slog.Logger
+	available         string
+	enabled           string
+	host              *hostexec.Runner
+	configTmpl        *template.Template
+	panelSSLListenEnv string
 }
 
 type RealConfig struct {
 	SitesAvailable string
 	SitesEnabled   string
 	HostRoot       string
+	PanelSSLListen string
 }
 
 func NewRealManager(cfg RealConfig, logger *slog.Logger) (*RealManager, error) {
@@ -36,11 +38,12 @@ func NewRealManager(cfg RealConfig, logger *slog.Logger) (*RealManager, error) {
 		logger = slog.Default()
 	}
 	return &RealManager{
-		logger:     logger,
-		available:  cfg.SitesAvailable,
-		enabled:    cfg.SitesEnabled,
-		host:       hostexec.New(cfg.HostRoot),
-		configTmpl: tmpl,
+		logger:            logger,
+		available:         cfg.SitesAvailable,
+		enabled:           cfg.SitesEnabled,
+		host:              hostexec.New(cfg.HostRoot),
+		configTmpl:        tmpl,
+		panelSSLListenEnv: strings.TrimSpace(cfg.PanelSSLListen),
 	}, nil
 }
 
@@ -56,6 +59,7 @@ func (m *RealManager) WriteConfig(ctx context.Context, siteKey string, cfg SiteC
 	}
 
 	useSSL := cfg.SSLEnabled && m.certificateExists(cfg.PrimaryDomain)
+	sslListen := m.resolvedSiteSSLListen()
 
 	var buf bytes.Buffer
 	if err := m.configTmpl.Execute(&buf, map[string]any{
@@ -64,6 +68,7 @@ func (m *RealManager) WriteConfig(ctx context.Context, siteKey string, cfg SiteC
 		"Upstream":     fmt.Sprintf("http://%s:%d", cfg.UpstreamHost, cfg.UpstreamPort),
 		"SSL":          useSSL,
 		"ForceHTTPS":   cfg.ForceHTTPS && useSSL,
+		"SSLListen":    sslListen,
 		"AcmeLocation": acmeChallengeLocation,
 	}); err != nil {
 		return fmt.Errorf("render nginx config: %w", err)
@@ -95,6 +100,13 @@ func (m *RealManager) WriteConfig(ctx context.Context, siteKey string, cfg SiteC
 	if err := m.host.Symlink(linkTarget, enabledPath); err != nil {
 		return fmt.Errorf("enable site: %w", err)
 	}
+	if useSSL {
+		if err := m.syncSNIMap(allDomains, false); err != nil {
+			return fmt.Errorf("sync SNI map: %w", err)
+		}
+	} else if err := m.syncSNIMap(allDomains, true); err != nil {
+		return fmt.Errorf("sync SNI map: %w", err)
+	}
 
 	m.logger.InfoContext(ctx, "nginx config written",
 		"site_key", siteKey,
@@ -108,10 +120,14 @@ func (m *RealManager) WriteConfig(ctx context.Context, siteKey string, cfg SiteC
 func (m *RealManager) RemoveConfig(ctx context.Context, siteKey string) error {
 	safeName := safeFilename(siteKey)
 	removed := 0
+	var removedDomains []string
 	for _, prefix := range []string{"barn-", "dockpilot-", "dock-pilot-"} {
 		name := prefix + safeName + ".conf"
 		availablePath := filepath.Join(m.available, name)
 		enabledPath := filepath.Join(m.enabled, name)
+		if raw, err := os.ReadFile(availablePath); err == nil {
+			removedDomains = append(removedDomains, serverNamesFromConfig(string(raw))...)
+		}
 		if err := m.host.Remove(enabledPath); err == nil {
 			removed++
 		}
@@ -123,9 +139,13 @@ func (m *RealManager) RemoveConfig(ctx context.Context, siteKey string) error {
 	// Also drop any leftover vhost that still declares this domain (legacy/manual).
 	primary := strings.TrimSpace(siteKey)
 	if primary != "" {
+		removedDomains = append(removedDomains, primary)
 		if err := m.cleanupConflictingConfigs(primary, ""); err != nil {
 			m.logger.WarnContext(ctx, "nginx cleanup by domain failed", "domain", primary, "error", err)
 		}
+	}
+	if err := m.syncSNIMap(removedDomains, true); err != nil {
+		m.logger.WarnContext(ctx, "remove site from SNI map", "error", err)
 	}
 
 	m.logger.InfoContext(ctx, "nginx config removed",
@@ -304,7 +324,7 @@ const siteConfigTemplate = `server {
 }
 {{ if .SSL }}
 server {
-    listen 443 ssl;
+    listen {{ .SSLListen }} ssl;
     server_name {{ .Domains }};
 
     ssl_certificate /etc/letsencrypt/live/{{ .Primary }}/fullchain.pem;

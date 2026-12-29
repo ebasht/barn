@@ -157,6 +157,9 @@ func (m *RealManager) EnsureHostDefaults(ctx context.Context) error {
 	if err := m.ensurePanelBodyLimits(ctx); err != nil {
 		m.logger.WarnContext(ctx, "panel body limit patch", "error", err)
 	}
+	if err := m.repairSiteSNILocked(); err != nil {
+		return fmt.Errorf("repair site SNI mux: %w", err)
+	}
 	if err := m.TestConfig(ctx); err != nil {
 		return fmt.Errorf("nginx -t after host defaults: %w", err)
 	}

@@ -17,5 +17,6 @@ func NewFromConfig(cfg config.DeployConfig, logger *slog.Logger) (Manager, error
 		SitesAvailable: cfg.NginxSitesAvailable,
 		SitesEnabled:   cfg.NginxSitesEnabled,
 		HostRoot:       cfg.HostRoot,
+		PanelSSLListen: cfg.PanelSSLListen,
 	}, logger)
 }

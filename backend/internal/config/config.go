@@ -27,6 +27,7 @@ type DeployConfig struct {
 	NginxSitesEnabled   string
 	HostRoot            string // e.g. /host when API runs in Docker with / mounted
 	CertbotEmail        string
+	PanelSSLListen      string // e.g. 127.0.0.1:4443 when public :443 is an SNI mux
 	PortRangeStart      int
 	PortRangeEnd        int
 }
@@ -59,6 +60,7 @@ func Load() (Config, error) {
 			NginxSitesEnabled:   envOr("NGINX_SITES_ENABLED", "/etc/nginx/sites-enabled"),
 			HostRoot:            strings.TrimSpace(os.Getenv("HOST_ROOT")),
 			CertbotEmail:        strings.TrimSpace(os.Getenv("CERTBOT_EMAIL")),
+			PanelSSLListen:      strings.TrimSpace(os.Getenv("PANEL_SSL_LISTEN")),
 			PortRangeStart:      envInt("DEPLOY_PORT_START", 18080),
 			PortRangeEnd:        envInt("DEPLOY_PORT_END", 18999),
 		},
